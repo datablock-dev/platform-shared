@@ -55,6 +55,8 @@ jobs:
 
 When `app-id` and `app-private-key` are provided together, the action creates a GitHub App token and checks out the repository with `clean: false`. Existing callers can instead perform checkout themselves and pass `app-token`. The action expects `backend-<environment>.hcl` in the working directory and selects or creates a Terraform workspace with the same environment name. Its defaults are Terraform `1.10.4` and the `terraform` working directory.
 
+Providers are cached with `actions/cache` by default. A self-hosted runner that mounts a persistent volume for them can pass its path as `plugin-cache-dir` to both actions instead: the restore from GitHub is then skipped, which on a slow uplink is most of the job, and `terraform init` takes a `flock` on the directory, because Terraform does not make a shared plugin cache safe for concurrent writers.
+
 The plan action exposes `fmt-outcome`, `init-outcome`, `validate-outcome`, `plan-outcome`, and `plan-stdout`. It reports all Terraform outcomes in one comment before failing if any required step failed or was skipped. Set `summary: "false"` to disable the comment. The GitHub App must be able to read any private module repositories and write pull request comments.
 
 ### Terraform Apply
