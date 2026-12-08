@@ -53,6 +53,15 @@ inputs:
     description: Directory containing the Terraform root module.
     required: false
     default: terraform
+  terragrunt-version:
+    description: >-
+      Terragrunt version (for example 1.2.2). When set, working-directory is a
+      Terragrunt unit: init, validate, plan and apply run through terragrunt,
+      the backend comes from the unit's remote_state, and no workspace is
+      selected. Linux runners only. When empty, the actions run plain
+      Terraform with backend-<environment>.hcl as before.
+    required: false
+    default: ""
   plugin-cache-dir:
     description: >-
       Persistent Terraform plugin cache the runner provides, such as a mounted
@@ -117,6 +126,42 @@ runs:
       with:
         terraform_version: ${{ inputs.terraform-version }}
 
+    # Checked against the release's SHA256SUMS, so a tampered or truncated
+    # download fails here rather than running.
+    - name: Set up Terragrunt
+      if: ${{ inputs.terragrunt-version != '' }}
+      shell: bash
+      env:
+        TERRAGRUNT_VERSION: ${{ inputs.terragrunt-version }}
+      run: |
+        case "$RUNNER_ARCH" in
+          X64) arch=amd64 ;;
+          ARM64) arch=arm64 ;;
+          *) echo "Unsupported runner architecture: $RUNNER_ARCH"; exit 1 ;;
+        esac
+        asset="terragrunt_linux_${arch}"
+        base="https://github.com/gruntwork-io/terragrunt/releases/download/v${TERRAGRUNT_VERSION#v}"
+        bin_dir="$RUNNER_TEMP/terragrunt-bin"
+        mkdir -p "$bin_dir"
+        curl -fsSL --retry 3 -o "$bin_dir/terragrunt" "$base/$asset"
+        curl -fsSL --retry 3 -o "$RUNNER_TEMP/terragrunt-SHA256SUMS" "$base/SHA256SUMS"
+        expected=$(awk -v asset="$asset" '$2 == asset { print $1 }' "$RUNNER_TEMP/terragrunt-SHA256SUMS")
+        [ -n "$expected" ] || { echo "No checksum for $asset in SHA256SUMS"; exit 1; }
+        echo "$expected  $bin_dir/terragrunt" | sha256sum -c -
+        chmod +x "$bin_dir/terragrunt"
+        echo "$bin_dir" >> "$GITHUB_PATH"
+
+        # Terragrunt runs the real binary, not setup-terraform's wrapper, whose
+        # output handling is for steps that call terraform directly.
+        if [ -x "$TERRAFORM_CLI_PATH/terraform-bin" ]; then
+          echo "TG_TF_PATH=$TERRAFORM_CLI_PATH/terraform-bin" >> "$GITHUB_ENV"
+        fi
+        {
+          echo "TG_NON_INTERACTIVE=true"
+          # Plain lines, so the plan comment reads like Terraform's own output.
+          echo "TG_LOG_FORMAT=bare"
+        } >> "$GITHUB_ENV"
+
     - name: Set Terraform plugin cache directory
       shell: bash
       env:
@@ -159,12 +204,20 @@ runs:
     - name: Terraform format check
       shell: bash
       working-directory: ${{ inputs.working-directory }}
-      run: terraform fmt -check
+      env:
+        TF_CLI: ${{ inputs.terragrunt-version != '' && 'terragrunt' || 'terraform' }}
+      run: |
+        terraform fmt -check
+        # A unit's terragrunt.hcl is checked too; terraform fmt skips it.
+        if [[ "$TF_CLI" == terragrunt ]]; then
+          terragrunt hcl fmt --check
+        fi
 
     - name: Terraform init
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
+        TF_CLI: ${{ inputs.terragrunt-version != '' && 'terragrunt' || 'terraform' }}
         ENVIRONMENT: ${{ inputs.environment }}
         TF_VAR_github_token: ${{ steps.app-token.outputs.token || inputs.app-token }}
         PLUGIN_CACHE_DIR: ${{ inputs.plugin-cache-dir }}
@@ -176,24 +229,32 @@ runs:
           init_lock=(flock --timeout 600 "$TF_PLUGIN_CACHE_DIR/.terraform-init.lock")
         fi
 
-        "${init_lock[@]}" terraform init -input=false -reconfigure -backend-config="backend-${ENVIRONMENT}.hcl"
-        terraform workspace select "$ENVIRONMENT" || terraform workspace new "$ENVIRONMENT"
+        if [[ "$TF_CLI" == terragrunt ]]; then
+          # The unit's remote_state writes the backend; units use no workspaces.
+          "${init_lock[@]}" terragrunt init -input=false -reconfigure
+        else
+          "${init_lock[@]}" terraform init -input=false -reconfigure -backend-config="backend-${ENVIRONMENT}.hcl"
+          terraform workspace select "$ENVIRONMENT" || terraform workspace new "$ENVIRONMENT"
+        fi
 
     - name: Terraform validate
       shell: bash
       working-directory: ${{ inputs.working-directory }}
-      run: terraform validate -no-color
+      env:
+        TF_CLI: ${{ inputs.terragrunt-version != '' && 'terragrunt' || 'terraform' }}
+      run: '"$TF_CLI" validate -no-color'
 
     - name: Terraform state remove
       if: ${{ github.event_name == 'workflow_dispatch' && inputs.state-remove != '' }}
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
+        TF_CLI: ${{ inputs.terragrunt-version != '' && 'terragrunt' || 'terraform' }}
         STATE_REMOVE: ${{ inputs.state-remove }}
       run: |
         read -r -a resources <<< "$STATE_REMOVE"
         for resource in "${resources[@]}"; do
-          terraform state rm "$resource"
+          "$TF_CLI" state rm "$resource"
         done
 
     # For a create the provider reported as failed although the object exists.
@@ -204,11 +265,12 @@ runs:
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
+        TF_CLI: ${{ inputs.terragrunt-version != '' && 'terragrunt' || 'terraform' }}
         STATE_UNTAINT: ${{ inputs.state-untaint }}
       run: |
         read -r -a resources <<< "$STATE_UNTAINT"
         for resource in "${resources[@]}"; do
-          terraform untaint "$resource"
+          "$TF_CLI" untaint "$resource"
         done
 
     - name: Terraform import
@@ -216,6 +278,7 @@ runs:
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
+        TF_CLI: ${{ inputs.terragrunt-version != '' && 'terragrunt' || 'terraform' }}
         STATE_IMPORT: ${{ inputs.state-import }}
         TF_VAR_github_token: ${{ steps.app-token.outputs.token || inputs.app-token }}
       run: |
@@ -227,19 +290,21 @@ runs:
             echo "Invalid state-import entry '$pair'; expected address=id."
             exit 1
           fi
-          terraform import "$address" "$id"
+          "$TF_CLI" import "$address" "$id"
         done < <(printf '%s\n' "$STATE_IMPORT" | tr '[:space:]' '\n')
 
     - name: Terraform plan
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
+        TF_CLI: ${{ inputs.terragrunt-version != '' && 'terragrunt' || 'terraform' }}
         TF_VAR_github_token: ${{ steps.app-token.outputs.token || inputs.app-token }}
-      run: terraform plan -input=false -out=tfplan
+      run: '"$TF_CLI" plan -input=false -out=tfplan'
 
     - name: Terraform apply
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
+        TF_CLI: ${{ inputs.terragrunt-version != '' && 'terragrunt' || 'terraform' }}
         TF_VAR_github_token: ${{ steps.app-token.outputs.token || inputs.app-token }}
-      run: terraform apply -input=false -auto-approve tfplan
+      run: '"$TF_CLI" apply -input=false -auto-approve tfplan'

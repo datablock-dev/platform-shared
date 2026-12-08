@@ -41,6 +41,22 @@ inputs:
     description: Directory containing the Terraform root module.
     required: false
     default: terraform
+  terragrunt-version:
+    description: >-
+      Terragrunt version (for example 1.2.2). When set, working-directory is a
+      Terragrunt unit: init, validate, plan and apply run through terragrunt,
+      the backend comes from the unit's remote_state, and no workspace is
+      selected. Linux runners only. When empty, the actions run plain
+      Terraform with backend-<environment>.hcl as before.
+    required: false
+    default: ""
+  summary-label:
+    description: >-
+      Heading and comment key for the pull request comment. Defaults to
+      environment; set it when one workflow plans several units or root
+      modules for the same environment, or their comments overwrite each other.
+    required: false
+    default: ""
   plugin-cache-dir:
     description: >-
       Persistent Terraform plugin cache the runner provides, such as a mounted
@@ -126,6 +142,42 @@ runs:
       with:
         terraform_version: ${{ inputs.terraform-version }}
 
+    # Checked against the release's SHA256SUMS, so a tampered or truncated
+    # download fails here rather than running.
+    - name: Set up Terragrunt
+      if: ${{ inputs.terragrunt-version != '' }}
+      shell: bash
+      env:
+        TERRAGRUNT_VERSION: ${{ inputs.terragrunt-version }}
+      run: |
+        case "$RUNNER_ARCH" in
+          X64) arch=amd64 ;;
+          ARM64) arch=arm64 ;;
+          *) echo "Unsupported runner architecture: $RUNNER_ARCH"; exit 1 ;;
+        esac
+        asset="terragrunt_linux_${arch}"
+        base="https://github.com/gruntwork-io/terragrunt/releases/download/v${TERRAGRUNT_VERSION#v}"
+        bin_dir="$RUNNER_TEMP/terragrunt-bin"
+        mkdir -p "$bin_dir"
+        curl -fsSL --retry 3 -o "$bin_dir/terragrunt" "$base/$asset"
+        curl -fsSL --retry 3 -o "$RUNNER_TEMP/terragrunt-SHA256SUMS" "$base/SHA256SUMS"
+        expected=$(awk -v asset="$asset" '$2 == asset { print $1 }' "$RUNNER_TEMP/terragrunt-SHA256SUMS")
+        [ -n "$expected" ] || { echo "No checksum for $asset in SHA256SUMS"; exit 1; }
+        echo "$expected  $bin_dir/terragrunt" | sha256sum -c -
+        chmod +x "$bin_dir/terragrunt"
+        echo "$bin_dir" >> "$GITHUB_PATH"
+
+        # Terragrunt runs the real binary, not setup-terraform's wrapper, whose
+        # output handling is for steps that call terraform directly.
+        if [ -x "$TERRAFORM_CLI_PATH/terraform-bin" ]; then
+          echo "TG_TF_PATH=$TERRAFORM_CLI_PATH/terraform-bin" >> "$GITHUB_ENV"
+        fi
+        {
+          echo "TG_NON_INTERACTIVE=true"
+          # Plain lines, so the plan comment reads like Terraform's own output.
+          echo "TG_LOG_FORMAT=bare"
+        } >> "$GITHUB_ENV"
+
     - name: Set Terraform plugin cache directory
       shell: bash
       env:
@@ -159,8 +211,12 @@ runs:
       id: fmt
       shell: bash
       working-directory: ${{ inputs.working-directory }}
+      env:
+        TF_CLI: ${{ inputs.terragrunt-version != '' && 'terragrunt' || 'terraform' }}
       run: |
-        if terraform fmt -check; then
+        # A unit's terragrunt.hcl is checked too; terraform fmt skips it.
+        if terraform fmt -check &&
+          { [[ "$TF_CLI" != terragrunt ]] || terragrunt hcl fmt --check; }; then
           echo "outcome=success" >> "$GITHUB_OUTPUT"
         else
           echo "outcome=failure" >> "$GITHUB_OUTPUT"
@@ -171,6 +227,7 @@ runs:
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
+        TF_CLI: ${{ inputs.terragrunt-version != '' && 'terragrunt' || 'terraform' }}
         ENVIRONMENT: ${{ inputs.environment }}
         TF_VAR_github_token: ${{ steps.app-token.outputs.token || inputs.app-token }}
         PLUGIN_CACHE_DIR: ${{ inputs.plugin-cache-dir }}
@@ -188,8 +245,17 @@ runs:
           init_lock=(flock --timeout 600 "$TF_PLUGIN_CACHE_DIR/.terraform-init.lock")
         fi
 
-        if "${init_lock[@]}" terraform init -input=false -reconfigure -backend-config="backend-${ENVIRONMENT}.hcl" && \
-          (terraform workspace select "$ENVIRONMENT" || terraform workspace new "$ENVIRONMENT"); then
+        if [[ "$TF_CLI" == terragrunt ]]; then
+          # The unit's remote_state writes the backend; units use no workspaces.
+          run_init() { "${init_lock[@]}" terragrunt init -input=false -reconfigure; }
+        else
+          run_init() {
+            "${init_lock[@]}" terraform init -input=false -reconfigure -backend-config="backend-${ENVIRONMENT}.hcl" &&
+              (terraform workspace select "$ENVIRONMENT" || terraform workspace new "$ENVIRONMENT")
+          }
+        fi
+
+        if run_init; then
           echo "outcome=success" >> "$GITHUB_OUTPUT"
         else
           echo "outcome=failure" >> "$GITHUB_OUTPUT"
@@ -200,9 +266,11 @@ runs:
       if: ${{ steps.init.outputs.outcome == 'success' }}
       shell: bash
       working-directory: ${{ inputs.working-directory }}
+      env:
+        TF_CLI: ${{ inputs.terragrunt-version != '' && 'terragrunt' || 'terraform' }}
       run: |
         output_file="$RUNNER_TEMP/terraform-validate.txt"
-        if terraform validate -no-color > "$output_file" 2>&1; then
+        if "$TF_CLI" validate -no-color > "$output_file" 2>&1; then
           echo "outcome=success" >> "$GITHUB_OUTPUT"
         else
           echo "outcome=failure" >> "$GITHUB_OUTPUT"
@@ -222,10 +290,11 @@ runs:
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
+        TF_CLI: ${{ inputs.terragrunt-version != '' && 'terragrunt' || 'terraform' }}
         TF_VAR_github_token: ${{ steps.app-token.outputs.token || inputs.app-token }}
       run: |
         output_file="$RUNNER_TEMP/terraform-plan.txt"
-        if terraform plan -input=false -no-color -out=tfplan > "$output_file" 2>&1; then
+        if "$TF_CLI" plan -input=false -no-color -out=tfplan > "$output_file" 2>&1; then
           echo "outcome=success" >> "$GITHUB_OUTPUT"
         else
           echo "outcome=failure" >> "$GITHUB_OUTPUT"
@@ -277,7 +346,7 @@ runs:
       if: ${{ always() && inputs.summary == 'true' && github.event_name == 'pull_request' }}
       uses: datablock-dev/platform-shared/.github/actions/terraform-pr-summary@main
       with:
-        environment: ${{ inputs.environment }}
+        environment: ${{ inputs.summary-label || inputs.environment }}
         fmt-outcome: ${{ steps.fmt.outputs.outcome }}
         init-outcome: ${{ steps.init.outputs.outcome }}
         validate-outcome: ${{ steps.validate.outputs.outcome }}
